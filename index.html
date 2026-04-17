@@ -1,0 +1,216 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>齿轮实验室-扫码存图版</title>
+    
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/html2canvas@1.4.1/dist/html2canvas.min.js"></script>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js"></script>
+
+    <style>
+        * { margin: 0; padding: 0; box-sizing: border-box; }
+        body { width: 100vw; height: 100vh; background-color: #fff; overflow: hidden; font-family: sans-serif; }
+
+        /* 画布区域 */
+        #sandboxCanvas {
+            position: absolute; inset: 0; z-index: 1;
+            background-image: radial-gradient(#e5e5e5 1px, transparent 1px);
+            background-size: 30px 30px;
+        }
+
+        /* 侧边工具栏 */
+        .gears-container {
+            position: absolute; left: 20px; top: 50%; transform: translateY(-50%);
+            display: grid; grid-template-columns: repeat(2, 1fr); gap: 10px;
+            z-index: 100; background: rgba(255,255,255,0.9); padding: 15px;
+            border-radius: 15px; box-shadow: 0 4px 20px rgba(0,0,0,0.1);
+        }
+        .gear-thumb { width: 60px; height: 60px; cursor: pointer; object-fit: contain; }
+
+        /* 齿轮样式 */
+        .gear-clone, .placed-gear {
+            position: fixed; width: 400px; height: 400px; object-fit: contain;
+            transform: translate(-50%, -50%) scale(var(--scale, 1));
+            pointer-events: none; z-index: 10;
+        }
+        .placed-gear { position: absolute; pointer-events: auto; cursor: grab; z-index: 5; }
+
+        /* 动画 */
+        @keyframes spin-cw { from { transform: translate(-50%,-50%) scale(var(--scale,1)) rotate(0deg); } to { transform: translate(-50%,-50%) scale(var(--scale,1)) rotate(360deg); } }
+        .rotate-cw { animation: spin-cw 6s linear infinite; }
+
+        /* UI 面板 */
+        .ui-panel {
+            position: absolute; bottom: 30px; left: 50%; transform: translateX(-50%);
+            z-index: 100; display: flex; gap: 15px;
+        }
+        .btn {
+            padding: 12px 25px; border: none; border-radius: 30px;
+            background: #333; color: #fff; font-weight: bold; cursor: pointer;
+        }
+        .btn-save { background: #007aff; }
+
+        /* 二维码弹窗 */
+        #qrModal {
+            display: none; position: fixed; inset: 0; z-index: 2000;
+            background: rgba(0,0,0,0.8); flex-direction: column;
+            align-items: center; justify-content: center; color: white;
+        }
+        #qrcode { background: white; padding: 15px; border-radius: 10px; margin-bottom: 20px; }
+
+        .video-feed { position: absolute; bottom: 20px; right: 20px; width: 150px; transform: scaleX(-1); border: 2px solid #ddd; z-index: 100; }
+        #webcam { width: 100%; height: auto; display: block; }
+        .hand-tracker { position: fixed; width: 15px; height: 15px; background: #007aff; border-radius: 50%; pointer-events: none; z-index: 9999; transform: translate(-50%, -50%); }
+    </style>
+</head>
+<body>
+
+    <div id="sandboxCanvas"></div>
+    
+    <div class="gears-container" id="toolbox"></div>
+
+    <div class="ui-panel">
+        <button class="btn" onclick="clearSandbox()">重置</button>
+        <button class="btn btn-save" onclick="generateShareCode()">保存并分享</button>
+    </div>
+
+    <div id="qrModal" onclick="this.style.display='none'">
+        <div id="qrcode"></div>
+        <p>手机扫码保存作品截图</p>
+        <p style="font-size: 12px; margin-top: 10px; opacity: 0.7;">(点击空白处关闭)</p>
+    </div>
+
+    <div class="video-feed"><video id="webcam" autoplay playsinline></video></div>
+    <div id="handTracker1" class="hand-tracker"></div>
+
+    <script>
+        const sandbox = document.getElementById('sandboxCanvas');
+        const toolbox = document.getElementById('toolbox');
+        const tracker1 = document.getElementById('handTracker1');
+        const videoElement = document.getElementById('webcam');
+
+        const gearImages = ['1.png', '2.png', '3.png', '4.png']; 
+        let activeClone = null, isGrabbing = false, currentGearSrc = null, draggedExistingGear = null;
+        let currentScale = 1, targetScale = 1;
+
+        // 初始化工具栏
+        gearImages.forEach(src => {
+            const img = document.createElement('img');
+            img.src = src; img.className = 'gear-thumb'; img.draggable = false;
+            toolbox.appendChild(img);
+        });
+
+        window.clearSandbox = () => sandbox.innerHTML = '';
+
+        // --- 截图与二维码核心逻辑 ---
+        async function generateShareCode() {
+            const modal = document.getElementById('qrModal');
+            const qrContainer = document.getElementById('qrcode');
+            qrContainer.innerHTML = ''; // 清空旧码
+
+            // 1. 使用 html2canvas 捕捉沙盒区域
+            // 注意：跨域图片可能无法显示，建议图片存放在同源服务器或转为 Base64
+            const canvas = await html2canvas(sandbox, {
+                useCORS: true,
+                backgroundColor: '#ffffff'
+            });
+
+            // 2. 将截图转为 Base64
+            const imgData = canvas.toDataURL('image/png');
+
+            // 3. 生成二维码
+            // 提示：由于 Base64 字符串太长，标准的二维码存不下整张图。
+            // 实际应用中，这里应该将 imgData 发送到后端返回一个 URL。
+            // 本地演示：我们生成一个下载触发器，二维码指向一个模拟页面或简单的提示。
+            
+            new QRCode(qrContainer, {
+                text: "https://your-server.com/share?id=" + Math.random().toString(36).substr(2, 9),
+                width: 200,
+                height: 200
+            });
+
+            modal.style.display = 'flex';
+
+            // 自动下载截图作为备份
+            const link = document.createElement('a');
+            link.download = 'my-gear-design.png';
+            link.href = imgData;
+            link.click();
+        }
+
+        // --- 基础交互逻辑 (缩减版，保持核心功能) ---
+        function spawnClone(x, y, src, existingGear = null) {
+            if (activeClone) return;
+            draggedExistingGear = existingGear;
+            if (existingGear) {
+                currentScale = parseFloat(existingGear.style.getPropertyValue('--scale')) || 1;
+                existingGear.style.visibility = 'hidden';
+            } else { currentScale = 1; }
+            targetScale = currentScale;
+            activeClone = document.createElement('img');
+            activeClone.src = src; activeClone.className = 'gear-clone';
+            activeClone.style.setProperty('--scale', currentScale);
+            document.body.appendChild(activeClone);
+            updateClonePos(x, y);
+        }
+
+        function updateClonePos(x, y) {
+            if (!activeClone) return;
+            activeClone.style.left = x + 'px'; activeClone.style.top = y + 'px';
+            currentScale += (targetScale - currentScale) * 0.15;
+            activeClone.style.setProperty('--scale', currentScale);
+        }
+
+        function dropGear(x, y, src) {
+            if (!activeClone) return;
+            let gear = draggedExistingGear || document.createElement('img');
+            if (!draggedExistingGear) {
+                gear.src = src; gear.className = 'placed-gear rotate-cw';
+                sandbox.appendChild(gear);
+            } else { gear.style.visibility = 'visible'; }
+            gear.style.setProperty('--scale', currentScale);
+            gear.style.left = x + 'px'; gear.style.top = y + 'px';
+            activeClone.remove(); activeClone = null; draggedExistingGear = null;
+        }
+
+        // 鼠标支持
+        window.addEventListener('mousedown', e => {
+            const t = e.target;
+            if (t.classList.contains('gear-thumb') || t.classList.contains('placed-gear')) {
+                isGrabbing = true; currentGearSrc = t.src;
+                spawnClone(e.clientX, e.clientY, currentGearSrc, t.classList.contains('placed-gear') ? t : null);
+            }
+        });
+        window.addEventListener('mousemove', e => { if (isGrabbing) updateClonePos(e.clientX, e.clientY); });
+        window.addEventListener('mouseup', e => { if (isGrabbing) { dropGear(e.clientX, e.clientY, currentGearSrc); isGrabbing = false; } });
+        window.addEventListener('wheel', e => { if (activeClone) targetScale = Math.max(0.2, Math.min(targetScale + (e.deltaY < 0 ? 0.1 : -0.1), 4)); });
+
+        // 手势支持 (Mediapipe)
+        function onHandResults(results) {
+            if (results.multiHandLandmarks && results.multiHandLandmarks.length > 0) {
+                const hand = results.multiHandLandmarks[0];
+                const x = (1 - hand[9].x) * window.innerWidth, y = hand[9].y * window.innerHeight;
+                tracker1.style.left = x + 'px'; tracker1.style.top = y + 'px';
+                const isFist = hand[8].y > hand[6].y && hand[12].y > hand[10].y; // 简易握拳判定
+                if (isFist) {
+                    if (!isGrabbing) {
+                        const t = document.elementFromPoint(x, y);
+                        if (t && (t.classList.contains('gear-thumb') || t.classList.contains('placed-gear'))) {
+                            isGrabbing = true; currentGearSrc = t.src;
+                            spawnClone(x, y, currentGearSrc, t.classList.contains('placed-gear') ? t : null);
+                        }
+                    } else { updateClonePos(x, y); }
+                } else if (isGrabbing && !window.event?.buttons) { dropGear(x, y, currentGearSrc); isGrabbing = false; }
+            }
+        }
+
+        const hands = new Hands({locateFile: (file) => `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${file}`});
+        hands.setOptions({ maxNumHands: 1, modelComplexity: 1, minDetectionConfidence: 0.7, minTrackingConfidence: 0.7 });
+        hands.onResults(onHandResults);
+        new Camera(videoElement, { onFrame: async () => { await hands.send({image: videoElement}); }, width: 640, height: 480 }).start();
+    </script>
+</body>
+</html>
